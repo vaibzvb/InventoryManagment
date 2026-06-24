@@ -63,6 +63,13 @@ def _decode(r: requests.Response) -> dict[str, Any]:
     #   - "business" errors (insufficient stock, contended) → 200 with
     #     {"ok": false, "error": {"code": ..., "message": ...}}
     # Both surface as APIError so the caller doesn't have to remember which.
+    #
+    # Note on `ok`: grpc-gateway with default protojson options DROPS fields
+    # at their zero value, so `ok=false` may be absent in the JSON. We detect
+    # business errors by the presence of a populated `error` object, not by
+    # `ok == false`. The server is also configured with EmitUnpopulated, but
+    # this client check is defence-in-depth in case a caller points at a
+    # gateway without that option.
     try:
         body = r.json() if r.text else {}
     except Exception:
@@ -70,9 +77,10 @@ def _decode(r: requests.Response) -> dict[str, Any]:
 
     if r.status_code >= 400:
         raise APIError(r.status_code, body.get("code", "HTTP_ERROR"), body.get("message", "request failed"))
-    if isinstance(body, dict) and body.get("ok") is False:
+    if isinstance(body, dict):
         err = body.get("error") or {}
-        raise APIError(r.status_code, err.get("code", "BUSINESS_ERROR"), err.get("message", "request failed"))
+        if isinstance(err, dict) and err.get("code"):
+            raise APIError(r.status_code, err.get("code", "BUSINESS_ERROR"), err.get("message", "request failed"))
     return body
 
 
