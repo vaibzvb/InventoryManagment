@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Money {
+  // Integer cents to avoid floating-point money. ISO-4217 currency in `currency`.
+  int64  cents    = 1;
+  string currency = 2;
+}
+
+message ErrorDetail {
+  // Stable machine-readable error code. UI/clients switch on this.
+  // Known codes: INSUFFICIENT_STOCK, CONTENDED, IDEMPOTENCY_CONFLICT,
+  // ILLEGAL_TRANSITION, NOT_FOUND, INVALID_ARGUMENT.
+  string code    = 1;
+  string message = 2;
+}

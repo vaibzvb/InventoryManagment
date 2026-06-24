@@ -1,0 +1,87 @@
+# Full local stack: app + postgres + redis + prometheus + grafana.
+# `make run` (which runs `docker compose -f this up --build`) is the
+# one-command "any machine" entry point promised by the spec.
+name: inventory-mgmt
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: inventory
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d inventory"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    environment:
+      GRPC_ADDR:    ":9090"
+      HTTP_ADDR:    ":8080"
+      METRICS_ADDR: ":9091"
+      POSTGRES_DSN: "postgres://app:app@postgres:5432/inventory?sslmode=disable"
+      REDIS_ADDR:   "redis://redis:6379/0"
+      LOG_FORMAT:   "json"
+      LOG_LEVEL:    "info"
+      APP_ENV:      "dev"
+      RUN_MIGRATIONS: "true"
+    ports:
+      - "9090:9090"  # gRPC
+      - "8080:8080"  # REST gateway + /healthz + /readyz
+      - "9091:9091"  # /metrics
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis:    { condition: service_healthy }
+
+  web:
+    build:
+      context: ../../web
+      dockerfile: Dockerfile
+    environment:
+      # In-network the backend is reachable as `app`; host port is for the
+      # browser-side links the UI might print.
+      API_BASE: "http://app:8080"
+    ports:
+      - "8501:8501"  # Streamlit
+    depends_on:
+      - app
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    volumes:
+      - ../docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # Prom defaults to :9090, which collides with the app's gRPC host port.
+    # We move Prom to :9095 so the host port mapping is unambiguous.
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.listen-address=:9095"
+    ports:
+      - "9095:9095"
+    depends_on: [app]
+
+  grafana:
+    image: grafana/grafana:11.0.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ../docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]

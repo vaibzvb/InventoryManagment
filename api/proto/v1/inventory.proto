@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "v1/common.proto";
+
+service InventoryService {
+  rpc GetProduct(GetProductRequest) returns (GetProductResponse) {
+    option (google.api.http) = { get: "/v1/products/{product_id}" };
+  }
+
+  rpc ListProducts(ListProductsRequest) returns (ListProductsResponse) {
+    option (google.api.http) = { get: "/v1/products" };
+  }
+
+  // CreateProduct seeds a new product and its initial inventory in a single
+  // transaction. Intended as a thin admin endpoint; production deployments
+  // would put this behind authn/authz (out of scope).
+  rpc CreateProduct(CreateProductRequest) returns (CreateProductResponse) {
+    option (google.api.http) = {
+      post: "/v1/products"
+      body: "*"
+    };
+  }
+
+  // ReserveStock decrements stock for each line atomically via optimistic locking.
+  // Returns INSUFFICIENT_STOCK or CONTENDED on failure (see ErrorDetail.code).
+  rpc ReserveStock(ReserveStockRequest) returns (ReserveStockResponse) {
+    option (google.api.http) = {
+      post: "/v1/inventory:reserve"
+      body: "*"
+    };
+  }
+
+  // ReleaseStock returns previously reserved stock to inventory. Used when an
+  // order is cancelled after stock was reserved.
+  rpc ReleaseStock(ReleaseStockRequest) returns (ReleaseStockResponse) {
+    option (google.api.http) = {
+      post: "/v1/inventory:release"
+      body: "*"
+    };
+  }
+}
+
+message Product {
+  string                    id          = 1;
+  string                    sku         = 2;
+  string                    name        = 3;
+  int64                     price_cents = 4;
+  int32                     stock       = 5;   // approximate; see README on caching/staleness
+  google.protobuf.Timestamp updated_at  = 6;
+}
+
+message StockItem {
+  string product_id = 1;
+  int32  quantity   = 2;
+}
+
+message GetProductRequest  { string product_id = 1; }
+message GetProductResponse { Product product = 1; }
+
+message ListProductsRequest  { int32 limit = 1; int32 offset = 2; }
+message ListProductsResponse { repeated Product products = 1; }
+
+message CreateProductRequest {
+  string sku           = 1;
+  string name          = 2;
+  int64  price_cents   = 3;
+  int32  initial_stock = 4;
+}
+message CreateProductResponse { Product product = 1; }
+
+message ReserveStockRequest {
+  // order_id is the caller's reference for this reservation. It is not
+  // required to exist as an Order row yet; ReserveStock only mutates inventory.
+  string             order_id = 1;
+  repeated StockItem items    = 2;
+}
+message ReserveStockResponse {
+  bool        ok    = 1;
+  ErrorDetail error = 2;
+}
+
+message ReleaseStockRequest {
+  string             order_id = 1;
+  repeated StockItem items    = 2;
+}
+message ReleaseStockResponse {
+  bool        ok    = 1;
+  ErrorDetail error = 2;
+}

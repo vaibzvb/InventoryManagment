@@ -1,0 +1,28 @@
+run:
+  timeout: 5m
+  go: "1.22"
+
+issues:
+  exclude-dirs:
+    - gen
+    - internal/db/sqlcdb
+
+linters:
+  disable-all: true
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosimple
+    - gofmt
+    - misspell
+    - revive
+
+linters-settings:
+  revive:
+    rules:
+      - name: var-naming
+      - name: error-return
+      - name: blank-imports

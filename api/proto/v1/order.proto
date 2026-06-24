@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "v1/common.proto";
+
+// Order lifecycle:
+//   PENDING ──► PAID ──► SHIPPED
+//      │         │
+//      └────► CANCELLED ◄────┘
+// Transitions are guarded by internal/order/statemachine.go. Same-state
+// transitions are idempotent no-ops, not errors.
+enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  PENDING                 = 1;
+  PAID                    = 2;
+  SHIPPED                 = 3;
+  CANCELLED               = 4;
+}
+
+service OrderService {
+  // CreateOrder is idempotent on `idempotency_key`: replays return the
+  // original Order. Reusing a key with a different body yields
+  // IDEMPOTENCY_CONFLICT.
+  rpc CreateOrder(CreateOrderRequest) returns (CreateOrderResponse) {
+    option (google.api.http) = {
+      post: "/v1/orders"
+      body: "*"
+    };
+  }
+
+  rpc GetOrder(GetOrderRequest) returns (GetOrderResponse) {
+    option (google.api.http) = { get: "/v1/orders/{order_id}" };
+  }
+
+  // AdvanceOrder moves an order to target_state. Returns ILLEGAL_TRANSITION
+  // when the transition is not allowed by the state machine. Returns ok with
+  // no state change when current == target (idempotent).
+  rpc AdvanceOrder(AdvanceOrderRequest) returns (AdvanceOrderResponse) {
+    option (google.api.http) = {
+      post: "/v1/orders/{order_id}:advance"
+      body: "*"
+    };
+  }
+}
+
+message OrderLineInput {
+  string product_id = 1;
+  int32  qty        = 2;
+}
+
+message OrderLine {
+  string id               = 1;
+  string product_id       = 2;
+  int32  qty              = 3;
+  int64  unit_price_cents = 4;
+}
+
+message Order {
+  string                    id          = 1;
+  string                    idempotency_key = 2;
+  OrderState                state       = 3;
+  int64                     total_cents = 4;
+  repeated OrderLine        lines       = 5;
+  google.protobuf.Timestamp created_at  = 6;
+  google.protobuf.Timestamp updated_at  = 7;
+}
+
+message CreateOrderRequest {
+  string                  idempotency_key = 1;
+  repeated OrderLineInput lines           = 2;
+}
+message CreateOrderResponse {
+  Order       order = 1;
+  ErrorDetail error = 2;
+}
+
+message GetOrderRequest  { string order_id = 1; }
+message GetOrderResponse { Order order = 1; ErrorDetail error = 2; }
+
+message AdvanceOrderRequest {
+  string     order_id     = 1;
+  OrderState target_state = 2;
+}
+message AdvanceOrderResponse {
+  Order       order = 1;
+  ErrorDetail error = 2;
+}

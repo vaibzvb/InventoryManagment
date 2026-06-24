@@ -1,0 +1,20 @@
+bin/
+dist/
+*.test
+*.out
+.env
+.env.local
+.idea/
+.vscode/
+.DS_Store
+coverage.txt
+
+# Claude Code session files (per-user, not for the repo)
+.claude/
+
+# Python (web/)
+__pycache__/
+*.pyc
+.venv/
+.streamlit/
+.pytest_cache/

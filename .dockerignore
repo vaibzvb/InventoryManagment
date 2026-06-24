@@ -1,0 +1,13 @@
+.git
+.github
+bin
+dist
+*.test
+*.out
+node_modules
+.idea
+.vscode
+.DS_Store
+docs
+loadtest
+deploy/k8s

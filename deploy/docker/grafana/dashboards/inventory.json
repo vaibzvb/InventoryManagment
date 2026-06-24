@@ -1,0 +1,68 @@
+{
+  "title": "Inventory Mgmt",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": ["inventory"],
+  "timezone": "",
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "gRPC requests / sec by method",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {
+          "expr": "sum by (method) (rate(inventory_grpc_requests_total[1m]))",
+          "legendFormat": "{{method}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "p95 gRPC latency by method",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(inventory_grpc_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{method}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Stock CAS retries (last 1m)",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 8},
+      "targets": [
+        {"expr": "sum(increase(inventory_stock_cas_retries_total[1m]))"}
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Order state transitions / sec",
+      "gridPos": {"h": 6, "w": 18, "x": 6, "y": 8},
+      "targets": [
+        {
+          "expr": "sum by (from, to) (rate(inventory_order_state_transitions_total[1m]))",
+          "legendFormat": "{{from}} → {{to}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "gRPC errors / sec by code",
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 14},
+      "targets": [
+        {
+          "expr": "sum by (code) (rate(inventory_grpc_requests_total{code!=\"OK\"}[1m]))",
+          "legendFormat": "{{code}}"
+        }
+      ]
+    }
+  ]
+}
