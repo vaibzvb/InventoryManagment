@@ -1,69 +1,89 @@
-# Inventory & Order Backend (Go)
+<div align="center">
 
-A production-style e-commerce backend in Go. Three load-bearing engineering stories:
+# Inventory & Order Backend
 
-1. **Optimistic-lock CAS prevents overselling** under concurrent demand.
-2. **An idempotent order state machine** makes retries and double-submits safe.
-3. **Containerized + observable**: one-command `docker compose up`, gRPC + REST, Prometheus metrics, Grafana dashboard.
+**A production-style e-commerce backend in Go that cannot oversell, even with 50 buyers racing for the last unit.**
+
+[![CI](https://github.com/vaibzvb/InventoryManagment/actions/workflows/ci.yml/badge.svg)](https://github.com/vaibzvb/InventoryManagment/actions/workflows/ci.yml)
+![Go](https://img.shields.io/badge/Go-1.22-00ADD8?logo=go&logoColor=white)
+![gRPC](https://img.shields.io/badge/gRPC-+_REST_gateway-244c5a)
+![Postgres](https://img.shields.io/badge/PostgreSQL-source_of_truth-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-read--through_cache-DC382D?logo=redis&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-+_Grafana-E6522C?logo=prometheus&logoColor=white)
+![Kubernetes](https://img.shields.io/badge/Kubernetes-HPA_ready-326CE5?logo=kubernetes&logoColor=white)
+
+[Quick start](#-quick-start) · [Architecture](#-architecture) · [Design decisions](#-design-decisions) · [API](#-api) · [Testing](#-testing) · [Observability](#-observability)
+
+</div>
 
 ---
 
-## Quick start
+## ✨ Highlights
+
+| | What | How |
+|---|---|---|
+| 🔒 | **No overselling under concurrency** | Optimistic-lock compare-and-swap on a `version` column, full-jitter retries, and a `CHECK (stock >= 0)` backstop in the schema |
+| 🔁 | **Safe retries and double-submits** | Idempotency keys with body-hash conflict detection, plus an order state machine where same-state transitions are no-ops |
+| 📦 | **One command to run, built to be observed** | `make run` starts the app, Postgres, Redis, Prometheus, Grafana and a Streamlit demo UI. The app speaks gRPC and REST and exports Prometheus metrics |
+
+---
+
+## 🚀 Quick start
+
+**Prerequisites:** Docker. Go 1.22 is only needed to build or test outside containers.
 
 ```bash
-# Run the full stack (app + postgres + redis + prometheus + grafana):
-make run                  # docker compose up --build
-
-# In another terminal: tail logs / hit the API
-make logs
-curl http://localhost:8080/healthz
-
-# Lint, test (with race detector), build:
-make test                 # spins up testcontainers
-make lint
-make build
-
-# Regenerate gRPC + sqlc Go code from proto/SQL:
-make tools                # one-time: installs buf, sqlc, migrate, protoc plugins
-make generate
-
-# Run the overselling load test:
-PRODUCT_ID=<uuid> make load
+make run            # docker compose up --build: the full stack
 ```
 
-After `make run`, services are reachable at:
+Then open the **demo UI at http://localhost:8501** and try the 🔥 *Overselling demo* tab. It fires N concurrent reservations at a product with `stock = 1`; exactly one succeeds.
 
-| Service          | URL/Port                                |
-| ---------------- | --------------------------------------- |
-| **Demo UI**      | **http://localhost:8501 (Streamlit)**   |
-| REST API         | http://localhost:8080/v1                |
-| gRPC             | localhost:9090                          |
-| /metrics         | http://localhost:9091/metrics           |
-| Prometheus       | http://localhost:9095                   |
-| Grafana          | http://localhost:3000 (anonymous Admin) |
+| Service | Address |
+|---|---|
+| **Demo UI** (Streamlit) | **http://localhost:8501** |
+| REST API | http://localhost:8080/v1 |
+| gRPC | `localhost:9090` |
+| Metrics | http://localhost:9091/metrics |
+| Prometheus | http://localhost:9095 |
+| Grafana (anonymous admin) | http://localhost:3000 |
+| Health / readiness | http://localhost:8080/healthz · `/readyz` |
 
-The Streamlit UI (in `web/`) is a thin demo client. Three tabs:
+<details>
+<summary><b>All Make targets</b></summary>
 
-1. **Products** — list/seed/add products, see live stock.
-2. **Place order** — buy, watch the order state advance; try a double-submit (idempotent no-op) or an illegal transition.
-3. **🔥 Overselling demo** — fire N concurrent reservations against `stock=1`; the UI charts the outcome. **Exactly one** must succeed — this is the visual proof that the CAS retry loop works.
+| Target | Does |
+|---|---|
+| `make run` / `run-detached` / `stop` / `logs` | Manage the docker-compose stack |
+| `make test` | Unit + integration tests with `-race` (Docker needed for testcontainers) |
+| `make test-short` | Fast unit tests only |
+| `make lint` | golangci-lint |
+| `make build` | Build the server binary |
+| `make tools` | One-time install of buf, sqlc, migrate and the protoc plugins |
+| `make generate` | Regenerate gRPC + sqlc code (`proto` + `sqlc`) |
+| `make migrate-up` / `migrate-down` | Apply or roll back migrations against the compose Postgres |
+| `make load` | k6 overselling load test (`PRODUCT_ID=<uuid>`) |
+| `make docker-build` | Build the app image locally |
+
+</details>
 
 ---
 
-## Architecture
+## 🏗 Architecture
 
 ```mermaid
 flowchart LR
   client[Client]
+  ui[Streamlit UI<br/>:8501]
   rest[REST gateway<br/>:8080]
   grpc[gRPC server<br/>:9090]
-  inv[InventoryService<br/>+ CAS retry loop]
-  ord[OrderService<br/>+ state machine]
+  inv[InventoryService<br/>CAS retry loop]
+  ord[OrderService<br/>state machine]
   cache[(Redis<br/>product cache)]
   pg[(Postgres<br/>source of truth)]
   prom[(Prometheus)]
   graf[Grafana]
 
+  ui -- HTTP/JSON --> rest
   client -- HTTP/JSON --> rest
   client -- gRPC --> grpc
   rest --> grpc
@@ -77,252 +97,219 @@ flowchart LR
   prom --> graf
 ```
 
-Layered as **clean/hexagonal**:
+The code follows **clean / hexagonal** layering. Domain logic never imports transport or storage.
 
-- `cmd/server` — composition root only.
-- `internal/domain` — pure types + sentinel errors. No I/O.
-- `internal/inventory`, `internal/order` — application services. Talk to repos via interfaces.
-- `internal/db/sqlcdb` — sqlc-generated persistence adapter.
-- `internal/cache` — Redis read-through cache.
-- `internal/transport/{grpcserver,httpgateway}` — protocol adapters.
-- `internal/observability` — slog + Prometheus interceptors.
-- `api/proto/v1` — `.proto` source of truth. `gen/go/v1` is committed generated output.
+| Layer | Package | Role |
+|---|---|---|
+| Composition root | `cmd/server` | Wires everything together, nothing else |
+| Domain | `internal/domain` | Pure types and sentinel errors. No I/O |
+| Application | `internal/inventory`, `internal/order` | Business rules; talk to storage through interfaces |
+| Persistence | `internal/db/sqlcdb`, `internal/cache` | sqlc-generated Postgres adapter; Redis read-through cache |
+| Transport | `internal/transport/{grpcserver,httpgateway}` | gRPC handlers and the grpc-gateway REST proxy |
+| Contract | `api/proto/v1` → `gen/go/v1` | `.proto` is the source of truth; generated code is committed |
 
 ---
 
-## The three resume-defensible cores
+## 🧠 Design decisions
 
 ### 1. Optimistic locking prevents overselling
 
-Hot inventory rows can't tolerate `SELECT FOR UPDATE` — one buyer would serialise every other buyer behind a row lock and collapse throughput to `O(1/latency)`. We use **optimistic concurrency control** instead:
+A hot inventory row can't afford `SELECT … FOR UPDATE`: every buyer would queue behind one row lock. The service uses **optimistic concurrency control** instead.
 
 ```go
-// internal/inventory/service.go (excerpt — full version is heavily commented)
+// internal/inventory/service.go (simplified)
 for attempt := 0; attempt < cfg.MaxAttempts; attempt++ {
-    row := SELECT stock, version FROM inventory_items WHERE product_id=$1
+    row := SELECT stock, version FROM inventory_items WHERE product_id = $1
     if row.stock < qty { return ErrInsufficientStock }
+
     n := UPDATE inventory_items
-         SET   stock=stock-qty, version=version+1
-         WHERE product_id=$1 AND version=$row.version AND stock >= $qty
-    if n == 1 { return nil }           // CAS won
-    sleepFullJitterBackoff(attempt)    // CAS lost — retry
+         SET   stock = stock - qty, version = version + 1
+         WHERE product_id = $1 AND version = $row.version AND stock >= $qty
+    if n == 1 { return nil }          // CAS won
+    sleepFullJitterBackoff(attempt)   // CAS lost: back off and retry
 }
 return ErrContended
 ```
 
-**Why this is correct:** the `WHERE version=$old` filter is atomic with the update — Postgres guarantees at-most-one writer wins for any given `(product_id, version)` pair. Losers see `n=0` and retry; only one goroutine ever decrements stock at a given version.
-
-**Belt-and-suspenders:** the schema has `CHECK (stock >= 0)`. Even if the app had a bug, the DB physically cannot store negative stock.
-
-**Backoff policy:** full-jitter exponential (Marc Brooker / AWS Architecture Blog 2015) — de-synchronises the herd; without jitter contending goroutines wake at the same instant and immediately collide again.
-
-The concurrency test (`internal/inventory/service_test.go::TestReserveStock_NoOversell_UnderConcurrency`):
-
-> 50 goroutines race to buy the last unit. Assert: **exactly one** success; the other 49 fail with `INSUFFICIENT_STOCK` or `CONTENDED`; final stock is `0`, never negative. Runs under `go test -race`.
+- **Why it's correct:** the `version = $old` predicate is atomic with the update, so at most one writer wins per `(product_id, version)`. Losers see `n = 0` and retry.
+- **Belt and braces:** the schema enforces `CHECK (stock >= 0)`. Even a bug in the app cannot store negative stock.
+- **Full-jitter backoff** spreads out retries. Without jitter, the losers wake at the same instant and collide again.
 
 ### 2. Idempotent order state machine
 
 ```mermaid
 stateDiagram-v2
-    [*]      --> PENDING
-    PENDING  --> PAID
-    PENDING  --> CANCELLED
-    PAID     --> SHIPPED
-    PAID     --> CANCELLED
-    SHIPPED  --> [*]
+    [*]       --> PENDING
+    PENDING   --> PAID
+    PENDING   --> CANCELLED
+    PAID      --> SHIPPED
+    PAID      --> CANCELLED
+    SHIPPED   --> [*]
     CANCELLED --> [*]
 ```
 
-Rules (`internal/order/statemachine.go`):
+- **Only the drawn transitions are legal.** Anything else returns `ILLEGAL_TRANSITION`, a permanent client error that should not be retried.
+- **Same-state transitions are no-ops,** not errors. Advancing an order that is already `PAID` to `PAID` succeeds and changes nothing.
+- **Cancelling releases reserved stock exactly once,** even when the cancel is repeated.
+- **Concurrent advances are serialised** with `SELECT … FOR UPDATE`. Pessimistic locking fits here: an order sees only 2–3 writes in its lifetime, unlike a hot inventory row.
 
-1. Only the transitions in the diagram are legal. Anything else is `ErrIllegalTransition` (permanent client error — do not retry).
-2. **Same-state transitions are no-ops**, not errors. `AdvanceOrder(order_id, PAID)` called twice on an already-`PAID` order is idempotent.
-3. Concurrent advances on the same order are serialised by `SELECT … FOR UPDATE` inside the tx — pessimistic locking is the right tool here because orders are low-write hotspots (2–3 advances per lifetime). Compare with the inventory path which is read-heavy on a hot row and uses CAS.
+**`CreateOrder` idempotency.** One round trip does `INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`. If the key already exists, the stored `body_hash` is compared:
 
-**`CreateOrder` idempotency by `idempotency_key`:**
+| Replayed request | Result |
+|---|---|
+| Same key, same body | Returns the original order (a true replay) |
+| Same key, different body | `IDEMPOTENCY_CONFLICT`. A client bug is never silently merged |
 
-- `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` in one round trip.
-- If the row already exists, we look it up and compare `body_hash`:
-  - **match** → return the original order (true replay).
-  - **mismatch** → `ErrIdempotencyConflict` (client bug: same key, different payload — must never silently merge).
+### 3. Caching: read-through, invalidate on write
 
-Tests cover legal transitions, illegal transitions, double-submits, idempotent cancel, concurrent replays (`TestCreateOrder_ConcurrentReplaysAreSafe`).
+| Path | Strategy |
+|---|---|
+| `GetProduct` | Read Redis; on a miss, read Postgres and cache it for 60 s |
+| Writes | Write Postgres first, then **delete** the cache key (no write-through) |
+| Stock on the order path | **Never read from cache.** `ReserveStock` re-reads `(stock, version)` inside the CAS loop |
 
-### 3. Caching strategy — read-through + invalidate-on-write
-
-| Path        | Strategy                                                                                                            |
-| ----------- | ------------------------------------------------------------------------------------------------------------------- |
-| `GetProduct` | Try Redis. Miss → Postgres → populate Redis with 60s TTL.                                                          |
-| Writes      | Mutate Postgres first (source of truth), then **DELETE** the cache key (do not write-through).                      |
-| Stock reads on the order path | **Never** trust cache — `ReserveStock` re-reads stock+version inside the CAS loop. Cache is for browse/listing UX only. |
-
-**Why delete-on-write, not write-through?** Two concurrent writers can interleave their cache writes and leave stale data:
+Why delete instead of write-through? Two concurrent writers can interleave their cache writes and leave stale data behind:
 
 ```
-T1: PG write v1   →   PG write v2 (T2)  →  cache=v2 (T2)  →  cache=v1 (T1)  ❌
+T1: PG ← v1    T2: PG ← v2    T2: cache ← v2    T1: cache ← v1   ❌ stale
 ```
 
-Delete-on-write avoids this — the next reader re-populates from the (already-consistent) DB.
-
-**Staleness budget.** `GetProduct` can return up to 60s old. For browsing this is fine. For ordering we don't trust the cache at all: `ReserveStock` always re-reads `(stock, version)` inside the CAS loop, so the cache cannot cause overselling — only stale-looking product prices on a listing page, which a refresh fixes.
+With delete-on-write, the next reader repopulates from the already-consistent database. The worst case is a product listing up to 60 s stale. The cache can never cause an oversell.
 
 ---
 
-## API reference
+## 🔌 API
 
-REST routes come from `google.api.http` annotations on the `.proto` files; gRPC is the primary contract, REST is generated.
+gRPC is the primary contract. REST routes are generated from `google.api.http` annotations in the `.proto` files.
 
-| Method | Path                                      | gRPC RPC                              |
-| ------ | ----------------------------------------- | ------------------------------------- |
-| GET    | `/v1/products`                            | `InventoryService.ListProducts`       |
-| GET    | `/v1/products/{product_id}`               | `InventoryService.GetProduct`         |
-| POST   | `/v1/products`                            | `InventoryService.CreateProduct`      |
-| POST   | `/v1/inventory:reserve`                   | `InventoryService.ReserveStock`       |
-| POST   | `/v1/inventory:release`                   | `InventoryService.ReleaseStock`       |
-| POST   | `/v1/orders`                              | `OrderService.CreateOrder`            |
-| GET    | `/v1/orders/{order_id}`                   | `OrderService.GetOrder`               |
-| POST   | `/v1/orders/{order_id}:advance`           | `OrderService.AdvanceOrder`           |
+| Method | Path | gRPC RPC |
+|---|---|---|
+| `GET` | `/v1/products` | `InventoryService.ListProducts` |
+| `GET` | `/v1/products/{product_id}` | `InventoryService.GetProduct` |
+| `POST` | `/v1/products` | `InventoryService.CreateProduct` |
+| `POST` | `/v1/inventory:reserve` | `InventoryService.ReserveStock` |
+| `POST` | `/v1/inventory:release` | `InventoryService.ReleaseStock` |
+| `POST` | `/v1/orders` | `OrderService.CreateOrder` |
+| `GET` | `/v1/orders/{order_id}` | `OrderService.GetOrder` |
+| `POST` | `/v1/orders/{order_id}:advance` | `OrderService.AdvanceOrder` |
 
-Stable error codes returned in `error.code`:
-
-`INSUFFICIENT_STOCK`, `CONTENDED`, `IDEMPOTENCY_CONFLICT`, `ILLEGAL_TRANSITION`, `NOT_FOUND`, `INVALID_ARGUMENT`.
-
-Sample:
+**Stable error codes** (in `error.code`): `INSUFFICIENT_STOCK` · `CONTENDED` · `IDEMPOTENCY_CONFLICT` · `ILLEGAL_TRANSITION` · `NOT_FOUND` · `INVALID_ARGUMENT`
 
 ```bash
-# Create an order (server prices it from current product price):
+# Create an order (the server prices it from the current product price)
 curl -s -X POST http://localhost:8080/v1/orders \
   -H "Content-Type: application/json" \
-  -d '{
-        "idempotency_key": "order-42",
-        "lines": [{"product_id": "<uuid>", "qty": 2}]
-      }'
+  -d '{"idempotency_key": "order-42", "lines": [{"product_id": "<uuid>", "qty": 2}]}'
 
-# Advance it (idempotent — retries are safe):
-curl -s -X POST http://localhost:8080/v1/orders/<order_id>:advance \
+# Advance it (idempotent: retries are safe)
+curl -s -X POST "http://localhost:8080/v1/orders/<order_id>:advance" \
   -H "Content-Type: application/json" \
   -d '{"target_state": "PAID"}'
 ```
 
 ---
 
-## Tests
-
-`make test` runs everything with `-race`. Concurrency tests use **testcontainers-go** to spin up a fresh Postgres per package; they're skipped under `-short`.
+## 🧪 Testing
 
 ```bash
-make test         # full suite, requires Docker
-make test-short   # unit-only (no testcontainers)
+make test         # full suite with -race; needs Docker
+make test-short   # unit tests only, no containers
 ```
 
-Key tests to call out:
+Integration tests use **testcontainers-go** to start a fresh Postgres per package. They are skipped under `-short`.
 
-- `TestReserveStock_NoOversell_UnderConcurrency` — 50 goroutines, 1 unit, exactly 1 wins, final stock = 0.
-- `TestReserveStock_PartialReservation_LeavesNoSideEffects` — atomicity across lines.
-- `TestCreateOrder_ConcurrentReplaysAreSafe` — same idempotency key, N concurrent requests, exactly one create + N-1 replays returning the same id.
-- `TestAdvanceOrder_LegalTransitionsAndIdempotency` — same-state advance is a no-op, not an error.
-- `TestAdvanceOrder_CancelReleasesStock` + idempotent cancel does not double-release.
+| Test | Proves |
+|---|---|
+| `TestReserveStock_NoOversell_UnderConcurrency` | 50 goroutines, 1 unit: exactly one wins, final stock is 0 |
+| `TestReserveStock_PartialReservation_LeavesNoSideEffects` | Multi-line reservations are all-or-nothing |
+| `TestCreateOrder_ConcurrentReplaysAreSafe` | N concurrent requests with one key → one create, N−1 replays of the same id |
+| `TestCreateOrder_IdempotencyConflict` | Same key with a different body is rejected |
+| `TestAdvanceOrder_LegalTransitionsAndIdempotency` | Same-state advance is a no-op, not an error |
+| `TestAdvanceOrder_CancelReleasesStock` | Cancel returns stock, and a repeated cancel doesn't release it twice |
+| `TestStateMachine_*` | The transition table, exhaustively |
+| `TestProductCache_RoundTripAndInvalidate` | Cache population and invalidation |
 
----
+### Load test
 
-## Observability
-
-- **Structured logging** with `log/slog` (JSON by default; `LOG_FORMAT=text` for local).
-- **Prometheus** metrics on `:9091/metrics`:
-  - `inventory_grpc_requests_total{method,code}` and `inventory_grpc_request_duration_seconds_bucket{method}` (histogram).
-  - `inventory_stock_cas_retries_total` — surface contention.
-  - `inventory_order_state_transitions_total{from,to}`.
-- **Grafana** dashboard provisioned from `deploy/docker/grafana/dashboards/inventory.json`. Visit http://localhost:3000.
-- **Probes**: `/healthz` (liveness — process is up) and `/readyz` (readiness — db is reachable).
-
-> _Grafana screenshot placeholder — fill after a real load run._
->
-> ![Grafana dashboard](docs/grafana-screenshot.png)
-
----
-
-## Deployment
-
-- **docker-compose** (`make run`): full local stack.
-- **Kubernetes** (`make k8s-deploy`): apply `deploy/k8s/`. Includes Deployment (2 replicas), Service, ConfigMap, Secret, HPA (CPU-based, 2–10 replicas), and liveness/readiness probes.
-- **CI** (`.github/workflows/ci.yml`): lint (golangci-lint) → `go test -race` → build → on `main`, build & push Docker image to GHCR.
-
----
-
-## Load testing
-
-`loadtest/overselling.js` is a k6 script that fires N virtual users at the reservation endpoint for a single product whose stock is `1`. Thresholds **fail the run** unless exactly one VU succeeds and there are zero unexpected (5xx) responses.
+`loadtest/overselling.js` is a k6 script that sends `VUS` (default 50) virtual users at one product with `stock = 1`. Its thresholds **fail the run** unless exactly one reservation succeeds and no response is a 5xx.
 
 ```bash
-# 1. seed a product with stock=1 (psql against the compose postgres):
 make run-detached
-docker compose -f deploy/compose/docker-compose.yml exec postgres \
-  psql -U app -d inventory -c "
-    INSERT INTO products(sku,name,price_cents) VALUES('SKU-RACE','race',1999) RETURNING id;
-  "
-docker compose -f deploy/compose/docker-compose.yml exec postgres \
-  psql -U app -d inventory -c "
-    INSERT INTO inventory_items(product_id,stock) SELECT id,1 FROM products WHERE sku='SKU-RACE';
-  "
-
-# 2. run the script
-PRODUCT_ID=<paste-uuid> make load
+# Seed a product with stock = 1 (or use the demo UI's "Products" tab), then:
+PRODUCT_ID=<uuid> make load
 ```
-
-> **Numbers are placeholders until you run it on your machine — do not commit fabricated load results.**
->
-> ```
-> Successes:           1   (target: exactly 1)
-> Insufficient stock:  __  (clean rejections)
-> Contended:           __  (clean rejections)
-> Unexpected (5xx):    0   (must be 0)
-> p95 latency:         __ ms
-> p99 latency:         __ ms
-> ```
 
 ---
 
-## Layout
+## 📈 Observability
+
+- **Logs:** structured `log/slog`, JSON by default (`LOG_FORMAT=text` for local use).
+- **Metrics** on `:9091/metrics`:
+
+  | Metric | Tells you |
+  |---|---|
+  | `inventory_grpc_requests_total{method,code}` | Traffic and error rate per RPC |
+  | `inventory_grpc_request_duration_seconds` | Latency histogram per RPC |
+  | `inventory_stock_cas_retries_total` | How hard buyers are contending |
+  | `inventory_stock_reserved_total` | Units reserved |
+  | `inventory_order_state_transitions_total{from,to}` | Order flow through the state machine |
+
+- **Grafana** dashboard is provisioned automatically from `deploy/docker/grafana/dashboards/inventory.json`.
+- **Probes:** `/healthz` for liveness (process up) and `/readyz` for readiness (database reachable).
+
+---
+
+## ☁️ Deployment
+
+| Target | What you get |
+|---|---|
+| **docker-compose** (`make run`) | App, Postgres, Redis, Prometheus, Grafana and the Streamlit UI |
+| **Kubernetes** (`deploy/k8s/`) | Namespace, Deployment (2 replicas, liveness/readiness probes), Service, ConfigMap, Secret, and a CPU-based HPA scaling 2–10 |
+| **CI** (`.github/workflows/ci.yml`) | golangci-lint → `go vet` + `go test -race` → build → on `main`, push the image to GHCR |
+
+The Docker image is a multi-stage build with a distroless final stage.
+
+---
+
+## 🗺 Code tour
+
+| If you want to see… | Look at |
+|---|---|
+| Where overselling is prevented | `internal/inventory/service.go`, `reserveOne` |
+| Why optimistic locking beats `FOR UPDATE` here | The comments above `reserveOne` |
+| Proof the CAS loop holds under concurrency | `internal/inventory/service_test.go` |
+| How the state machine is encoded | `internal/order/statemachine.go` |
+| What a double `AdvanceOrder` does | `CanTransition` → the no-op branch |
+| How a retried `CreateOrder` is replayed | `internal/order/service.go`, `CreateOrder` |
+| How the cache relates to stock reservations | [Caching](#3-caching-read-through-invalidate-on-write) |
+
+<details>
+<summary><b>Full project layout</b></summary>
 
 ```
 cmd/server/                  composition root (main.go)
 internal/
   config/                    env-based config
   domain/                    pure types, sentinel errors
-  inventory/                 ReserveStock + CAS retry loop (commented)
+  inventory/                 ReserveStock + CAS retry loop
   order/                     state machine + idempotency
   cache/                     Redis read-through cache
-  db/                        pgx pool + embedded migrator + sqlc-generated code
+  db/                        pgx pool, embedded migrator, sqlc-generated code
+    migrations/              golang-migrate SQL files (embedded)
   observability/             slog + Prometheus interceptors
   transport/grpcserver/      proto ↔ domain adapters
   transport/httpgateway/     REST gateway via grpc-gateway
 api/proto/v1/                .proto source of truth
 gen/go/v1/                   generated pb.go, _grpc.pb.go, .pb.gw.go (committed)
-internal/db/migrations/      golang-migrate SQL files (embedded too)
 queries/                     sqlc query files
 web/                         Streamlit demo UI (Python)
 deploy/
-  docker/Dockerfile          multi-stage, distroless final
-  docker/prometheus.yml      scrape config
-  docker/grafana/            provisioned datasource + dashboard
-  compose/docker-compose.yml app + pg + redis + prom + grafana + web
+  docker/                    Dockerfile, prometheus.yml, Grafana provisioning
+  compose/                   docker-compose.yml
   k8s/                       Deployment, Service, ConfigMap, Secret, HPA
 loadtest/                    k6 scripts
 .github/workflows/ci.yml     lint + test -race + build + docker
-Makefile                     proto, run, test, load, k8s-deploy
+Makefile                     codegen, run, test, load
 ```
 
----
-
-## What an interviewer should ask, and what to answer
-
-| Question                                                                 | Where to look                                  |
-| ------------------------------------------------------------------------ | ---------------------------------------------- |
-| "Show me where overselling is prevented."                                | `internal/inventory/service.go::reserveOne`    |
-| "Why optimistic locking instead of SELECT FOR UPDATE?"                   | comments above `reserveOne` and in this README |
-| "Prove your CAS loop is correct under concurrency."                      | `service_test.go::TestReserveStock_NoOversell_UnderConcurrency` |
-| "How is the state machine encoded?"                                      | `internal/order/statemachine.go`               |
-| "What if a client calls AdvanceOrder twice?"                             | `CanTransition` → `NoOp` branch                |
-| "What if a CreateOrder is retried after a network blip?"                 | `internal/order/service.go::CreateOrder` (replay path) |
-| "What if a CreateOrder reuses an idempotency key with a different body?" | `ErrIdempotencyConflict`                       |
-| "How does the cache interact with stock reservations?"                   | the "Caching strategy" section above           |
+</details>
